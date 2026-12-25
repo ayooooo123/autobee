@@ -1,5 +1,6 @@
 const test = require('brittle')
 const b4a = require('b4a')
+const Corestore = require('corestore')
 const { create, replicateAndSync, same, encode } = require('./helpers')
 
 test('three-way fork and merge', async function (t) {
@@ -105,4 +106,69 @@ test('sequential fork and merge - multiple rounds', async function (t) {
   // auto2: round1 + round2 + round3 = 3 entries
   t.is(auto1.local.length, 5, 'auto1 wrote 5 entries total')
   t.is(auto2.local.length, 3, 'auto2 wrote 3 entries total')
+})
+
+test('appends landing while a flush is in flight get their own position', async function (t) {
+  const auto = await create(t)
+
+  const lengths = []
+  auto.on('appending', function (nodes) {
+    for (const node of nodes) lengths.push(node.length)
+  })
+
+  const pad = 'x'.repeat(2000)
+  const appends = []
+
+  for (let i = 0; i < 400; i++) {
+    appends.push(delay(Math.random() * 1000).then(() => auto.append(encode({ i, pad }))))
+  }
+
+  await Promise.all(appends)
+
+  t.is(auto.local.length, 400, 'every append landed')
+  t.is(new Set(lengths).size, 400, 'each at its own position')
+})
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+test('a round that sorts below our tip undoes it once, not per batch', async function (t) {
+  const storage = await t.tmp()
+
+  const auto1 = await create(t)
+  let auto2 = await create(t, auto1.key, { storage })
+
+  await auto1.append(encode({ msg: 'initial', from: 1 }))
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+
+  for (let i = 0; i < 10; i++) await auto1.append(encode({ msg: 'below', i }))
+  for (let i = 0; i < 5; i++) await auto2.append(encode({ msg: 'tip', i }))
+
+  await auto2.close()
+
+  // all ten are on disk before the db sees any of them, so they are one round
+  const store = new Corestore(storage, { manifestVersion: 2 })
+  const core = store.get({ key: auto1.local.key })
+  await core.ready()
+
+  const s1 = auto1.replicate(true)
+  const s2 = store.replicate(false)
+  s1.pipe(s2).pipe(s1)
+
+  await core.download({ start: 0, end: auto1.local.length }).done()
+
+  s1.destroy()
+  s2.destroy()
+  await store.close()
+
+  auto2 = await create(t, auto1.key, { storage })
+  await auto2.update()
+
+  t.is(auto2.stats.undos, 1, 'the tip is undone once')
+  t.is(auto2.stats.applies, 15, 'and applied again once')
+
+  await replicateAndSync(auto1, auto2)
+  t.ok(await same(auto1, auto2), 'same state')
 })

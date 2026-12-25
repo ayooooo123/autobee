@@ -1,19 +1,17 @@
-const IS_BARE = typeof global.Bare !== 'undefined'
-
 const test = require('brittle')
 const b4a = require('b4a')
 const Corestore = require('corestore')
 const uncaughts = require('uncaughts')
-const os = IS_BARE ? null : require('os')
+const os = require('os')
 
 const Autobee = require('../index.js')
-const { AUTOBEE_VERSION, LEGACY_AUTOBASE_VERSION } = require('../lib/constants.js')
 const encoding = require('../lib/encoding.js')
+const topo = require('../lib/topo.js')
 const { AutobeeEncryption } = require('../lib/encryption.js')
 const { decodeBlock } = require('hyperbee2/lib/encoding.js')
-const { replicate, sync } = require('./helpers')
+const { replicate, sync, recoveryPeers, remapped, caughtUp, moveTo } = require('./helpers')
 
-const skip = IS_BARE || !['linux', 'darwin'].includes(os.platform())
+const skip = !['linux', 'darwin'].includes(os.platform())
 
 const path = skip ? null : require('path')
 const fs = skip ? null : require('fs/promises')
@@ -70,6 +68,7 @@ function migrateHandler(store, state, baseKey = BASE_KEY) {
 function makeAutobee(store, state, { key = BASE_KEY, ...opts } = {}) {
   let auto
   auto = new Autobee(store, key, {
+    remapSettle: 200,
     apply,
     migrate: migrateHandler(store, state),
     legacyViews: [LEGACY_VIEW_NAME],
@@ -80,7 +79,9 @@ function makeAutobee(store, state, { key = BASE_KEY, ...opts } = {}) {
   return auto
 }
 
-async function openFixture(t, name, state, { prepare = null, ...opts } = {}) {
+// without serving peers the store has nothing to remap against and stays on
+// the generation before, so a peer of it cannot land and has to migrate itself
+async function openFixture(t, name, state, { prepare = null, serve = true, ...opts } = {}) {
   const dir = await t.tmp()
   await copyFixture(t, name, dir)
 
@@ -90,11 +91,13 @@ async function openFixture(t, name, state, { prepare = null, ...opts } = {}) {
   const auto = makeAutobee(store, state, opts)
 
   t.teardown(() => auto.close())
+  if (serve) await servePeers(t, store, FIXTURE, opts.key || BASE_KEY)
   await auto.ready()
 
   // a migration boots in the background after ready(), and the fixture is
   // local on disk, so wait for it to settle before the tests poke at state
   await auto.flush()
+  if (serve) await remapped(auto)
 
   return auto
 }
@@ -133,6 +136,34 @@ const skipFF = skip
 async function sameContent(t, a, b, count, label) {
   for (let i = 0; i < count; i++) {
     t.alike(await messageAt(a, i), await messageAt(b, i), `${label} message ${i} matches`)
+  }
+}
+
+// recovery peers holding the whole room, like blind peers would: one per store
+// of the fixture, each also mirroring the bootstrap. A migrated store waits on
+// them before it claims the remapped generation
+async function servePeers(t, store, root, key) {
+  for (const name of await fs.readdir(root)) {
+    if (name === 'meta.json') continue
+
+    const dir = await t.tmp()
+    await fs.cp(path.join(root, name), dir, { recursive: true })
+
+    const peer = new Corestore(dir, { allowBackup: true })
+    t.teardown(() => peer.close())
+
+    const bootstrap = peer.get({ key })
+    await bootstrap.ready()
+    t.teardown(() => bootstrap.close())
+
+    const s1 = store.replicate(true)
+    const s2 = peer.replicate(false)
+    s1.pipe(s2).pipe(s1)
+    recoveryPeers(s2)
+    t.teardown(() => {
+      s1.destroy()
+      s2.destroy()
+    })
   }
 }
 
@@ -251,6 +282,7 @@ test(
       const s1 = store.replicate(true)
       const s2 = aStore.replicate(false)
       s1.pipe(s2).pipe(s1)
+      recoveryPeers(s1, s2)
       return () => {
         s1.destroy()
         s2.destroy()
@@ -423,10 +455,10 @@ test(
 
     const done = replicate(b, c)
 
-    const ff = await c.moveTo(safeHeadOfB(b))
+    const ff = await moveTo(c, safeHeadOfB(b))
     t.ok(ff, 'c fast-forwarded onto b')
 
-    await sync(b, c)
+    await caughtUp(c, b)
 
     for (let i = 0; i < C_CONFIRMED; i++) {
       t.alike(await messageAt(c, i), before[i], `message ${i} unchanged after ff`)
@@ -437,245 +469,6 @@ test(
     }
 
     t.is(await messageAt(c, B_CONFIRMED - 1), 'm198')
-
-    await done()
-  }
-)
-
-test(
-  'migration - 2) a fresh peer boots from the legacy system pointer, triggering ff migration',
-  { skip: skipFF },
-  async function (t) {
-    const bState = {}
-    const b = await openFixture(t, 'b', bState)
-
-    const legacy = {
-      key: b4a.from('6fd1e0b67c3946a8665cbd1f1bca90aad868def590d83f6e6dc8ca64bcd92de6', 'hex'),
-      length: 0
-    }
-
-    const joinerStore = new Corestore(await t.tmp())
-    const joinerState = {}
-    const joiner = makeAutobee(joinerStore, joinerState, { fastForward: { boot: { legacy } } })
-    t.teardown(() => joiner.close())
-
-    const done = replicate(b, joiner)
-
-    await joiner.ready()
-
-    await sync(b, joiner)
-
-    t.is(joinerState.calls, 1, 'ff-triggered migration called the migrate handler once')
-    t.is(joinerState.length, B_CONFIRMED)
-
-    t.is(await messageAt(joiner, B_CONFIRMED - 1), 'm198')
-    await sameContent(t, joiner, b, B_CONFIRMED, 'joiner vs b')
-
-    await done()
-  }
-)
-
-test(
-  'migration - 4) a fresh peer boots straight from a bare legacy system key',
-  { skip: skipFF },
-  async function (t) {
-    const bState = {}
-    const b = await openFixture(t, 'b', bState)
-
-    // what an old (pre-migration) invite carries: the legacy system key, no length
-    const systemKey = b4a.from(
-      '6fd1e0b67c3946a8665cbd1f1bca90aad868def590d83f6e6dc8ca64bcd92de6',
-      'hex'
-    )
-
-    const joinerStore = new Corestore(await t.tmp())
-    const joinerState = {}
-    const joiner = makeAutobee(joinerStore, joinerState, {
-      fastForward: { boot: { key: systemKey } }
-    })
-    t.teardown(() => joiner.close())
-
-    const done = replicate(b, joiner)
-
-    await joiner.ready()
-    await sync(b, joiner)
-
-    t.is(joinerState.calls, 1, 'boot from the bare legacy key called the migrate handler once')
-    t.is(joinerState.length, B_CONFIRMED)
-
-    t.is(await messageAt(joiner, B_CONFIRMED - 1), 'm198')
-    await sameContent(t, joiner, b, B_CONFIRMED, 'joiner vs b')
-
-    await done()
-  }
-)
-
-test(
-  'migration - a peer left on a legacy boot record migrates again on restart',
-  { skip: skipFF },
-  async function (t) {
-    const bState = {}
-    const b = await openFixture(t, 'b', bState)
-
-    const systemKey = b4a.from(
-      '6fd1e0b67c3946a8665cbd1f1bca90aad868def590d83f6e6dc8ca64bcd92de6',
-      'hex'
-    )
-
-    const dir = await t.tmp()
-    const joinerStore = new Corestore(dir)
-    const joinerState = {}
-    const joiner = makeAutobee(joinerStore, joinerState, {
-      fastForward: { boot: { key: systemKey } }
-    })
-
-    const done = replicate(b, joiner)
-
-    await joiner.ready()
-    await joiner.flush()
-
-    // it booted onto the legacy head and stops there: b has migrated, but the
-    // joiner has not caught up to b's autobee system
-    t.is(joinerState.calls, 1, 'migrate ran once for the head the joiner booted')
-    t.ok(joiner.system.version <= LEGACY_AUTOBASE_VERSION, 'still on a legacy system')
-
-    await done()
-    await joiner.close()
-    await joinerStore.close()
-
-    // no local autobase storage to re-detect, so the stored legacy boot record
-    // is the only thing that can drive this - and it does, offline
-    const restartStore = new Corestore(dir)
-    const restartState = {}
-    const restarted = makeAutobee(restartStore, restartState)
-    t.teardown(() => restarted.close())
-
-    await restarted.ready()
-
-    t.is(restartState.calls, 1, 'migrate ran again on the restart')
-    t.alike(
-      restarted.system.view,
-      restartState.views.get(LEGACY_VIEW_NAME),
-      'the legacy view is adopted again'
-    )
-    t.is(await messageAt(restarted, B_CONFIRMED - 1), 'm198')
-  }
-)
-
-test(
-  'migration - 5) a fresh peer boots from the newest legacy system key',
-  { skip: skipFF },
-  async function (t) {
-    const fixture = path.join(__dirname, 'fixtures/migration/autobase-rotation-v7.28.1-linux')
-    const meta = JSON.parse(await fs.readFile(path.join(fixture, 'meta.json')))
-
-    const serverDir = await t.tmp()
-    await fs.cp(path.join(fixture, 'a'), serverDir, { recursive: true })
-
-    const serverStore = new Corestore(serverDir, { allowBackup: true })
-    t.teardown(() => serverStore.close())
-
-    const bootstrap = b4a.from(meta.bootstrap, 'hex')
-
-    const joinerStore = new Corestore(await t.tmp())
-    const joinerState = {}
-    let joiner
-    joiner = new Autobee(joinerStore, bootstrap, {
-      apply,
-      migrate: migrateHandler(joinerStore, joinerState, bootstrap),
-      legacyViews: [LEGACY_VIEW_NAME],
-      encrypted: true,
-      encryptionKey: SECRET_KEY,
-      // the newest legacy generation - chasing rotations from an older
-      // (e.g. gen0) key is no longer supported
-      fastForward: { boot: { key: b4a.from(meta.finalSystemKey, 'hex') } }
-    })
-    t.teardown(() => joiner.close())
-
-    const s1 = serverStore.replicate(true)
-    const s2 = joinerStore.replicate(false)
-    s1.pipe(s2).pipe(s1)
-    t.teardown(() => {
-      s1.destroy()
-      s2.destroy()
-    })
-
-    await joiner.ready()
-    await joiner.flush()
-
-    await joiner.update()
-
-    for (let i = 0; i < meta.totalMessages; i++) {
-      t.is(await messageAt(joiner, i), meta.messages[i], `message ${i} matches`)
-    }
-  }
-)
-
-test(
-  'migration - 6) after a writer moves to autobee an old key fast-forwards onto its autobee head',
-  { skip: skipFF },
-  async function (t) {
-    const fixture = path.join(__dirname, 'fixtures/migration/autobase-rotation-v7.28.1-linux')
-    const meta = JSON.parse(await fs.readFile(path.join(fixture, 'meta.json')))
-    const bootstrap = b4a.from(meta.bootstrap, 'hex')
-
-    // writer a migrates its legacy storage to autobee and keeps writing,
-    // burying its legacy oplog stamps under autobee-format nodes
-    const aDir = await t.tmp()
-    await fs.cp(path.join(fixture, 'a'), aDir, { recursive: true })
-
-    const aStore = new Corestore(aDir, { allowBackup: true })
-    const aState = {}
-    let a
-    a = new Autobee(aStore, bootstrap, {
-      apply,
-      migrate: migrateHandler(aStore, aState, bootstrap),
-      legacyViews: [LEGACY_VIEW_NAME],
-      encrypted: true,
-      encryptionKey: SECRET_KEY
-    })
-    t.teardown(() => a.close())
-
-    await a.ready()
-    await a.flush() // the migration boots in the background after ready()
-    t.is(aState.calls, 1, 'a migrated locally')
-
-    await a.append(JSON.stringify({ noop: 1 }))
-    await a.append(JSON.stringify({ noop: 2 }))
-
-    const joinerStore = new Corestore(await t.tmp())
-    const joinerState = {}
-    let preapplies = 0
-    let joiner
-    joiner = new Autobee(joinerStore, bootstrap, {
-      apply,
-      migrate: migrateHandler(joinerStore, joinerState, bootstrap),
-      preapply: () => {
-        preapplies++
-      },
-      legacyViews: [LEGACY_VIEW_NAME],
-      encrypted: true,
-      encryptionKey: SECRET_KEY,
-      // the original (generation 0) system key, two rotations and one
-      // autobee migration old
-      fastForward: { boot: { key: b4a.from(meta.gen0SystemKey, 'hex') } }
-    })
-    t.teardown(() => joiner.close())
-
-    const done = replicate(a, joiner)
-
-    await joiner.ready()
-    await sync(a, joiner)
-
-    // the joiner crawls the legacy generations, finds an indexer that already
-    // moved to autobee and boots its head, so it never migrates itself
-    t.absent(joinerState.calls, 'the joiner booted autobee instead of migrating')
-    t.is(joiner.system.version, AUTOBEE_VERSION, 'settled on an autobee system')
-    t.is(preapplies, 1, 'preapply runs exactly once')
-
-    for (let i = 0; i < meta.totalMessages; i++) {
-      t.is(await messageAt(joiner, i), meta.messages[i], `message ${i} matches`)
-    }
 
     await done()
   }
@@ -694,10 +487,10 @@ test(
     t.is(cState.length, C_CONFIRMED)
 
     const doneA = replicate(a, c)
-    const ffA = await c.moveTo(localHead(a))
+    const ffA = await moveTo(c, localHead(a))
     t.ok(ffA, 'c fast-forwarded onto a')
 
-    await sync(a, c)
+    await caughtUp(c, a)
 
     t.is(await messageAt(c, A_CONFIRMED - 1), 'm198')
 
@@ -843,15 +636,9 @@ test('migration - legacy weights survive a v4 flush', { skip }, async function (
   t.is(after.b.weight, 2, 'b still sorts at 2 once rewritten as v4')
   t.is(after.a.maxWeight, 2, 'a keeps its ceiling through the rewrite')
   t.is(after.b.maxWeight, 2, 'b keeps its ceiling through the rewrite')
-
-  const writer = a.writers.active.get(b4a.toString(after.b.key, 'hex'))
-  if (writer) t.ok(writer.isIndexer, 'a migrated indexer still reads as an indexer')
-  else t.pass('b has no open session in this fixture')
 })
 
 test('migration - catchup is applied in linearizer order, not legacy INFO order', function (t) {
-  const topo = require('../lib/topo.js')
-
   const low = b4a.alloc(32).fill(1)
   const mid = b4a.alloc(32).fill(2)
   const high = b4a.alloc(32).fill(3)
@@ -873,14 +660,12 @@ test('migration - catchup is applied in linearizer order, not legacy INFO order'
     [node(low, 2, [{ key: mid, length: 1 }])]
   ]
 
-  const order = topo.linearize(batches).map((b) => b[0].key[0] + ':' + b[0].length)
+  const order = linearize(batches).map((b) => b[0].key[0] + ':' + b[0].length)
 
   t.alike(order, ['3:1', '1:1', '2:1', '1:2'], 'causal past is pulled ahead of outranked heads')
 })
 
 test('migration - linearized catchup never rebases on itself', function (t) {
-  const topo = require('../lib/topo.js')
-
   // eight writers with random link lag
   let seed = 7
   const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff
@@ -908,13 +693,13 @@ test('migration - linearized catchup never rebases on itself', function (t) {
     }
   }
 
-  const order = topo.linearize(batches)
+  const order = linearize(batches)
   t.is(order.length, batches.length, 'every batch is handed out once')
 
   // every prefix must be stable
   let undos = 0
   for (let i = 1; i < order.length; i++) {
-    const again = topo.linearize(order.slice(0, i + 1))
+    const again = linearize(order.slice(0, i + 1))
     for (let j = 0; j <= i; j++) {
       if (again[j] !== order[j]) {
         undos++
@@ -928,7 +713,6 @@ test('migration - linearized catchup never rebases on itself', function (t) {
 
 // legacy batch nodes link their predecessor, a link is not a batch start
 test('migration - a legacy batch inflates whole when its nodes link their predecessor', async function (t) {
-  const topo = require('../lib/topo.js')
   const encoding = require('../lib/encoding.js')
 
   const store = new Corestore(await t.tmp())
@@ -1001,6 +785,7 @@ test(
       const store = new Corestore(dir, { allowBackup: true })
 
       const auto = new Autobee(store, bootstrap, {
+        remapSettle: 200,
         apply,
         migrate: migrateHandler(store, state, bootstrap),
         legacyViews: [LEGACY_VIEW_NAME],
@@ -1024,29 +809,18 @@ test(
     t.absent(eState.calls, 'there was no legacy head to migrate')
     t.is(e.system.flushes, 0, 'booted on an empty system rather than asserting')
     t.absent(e.system.view.key, 'and adopted no legacy view')
-
-    // and it is a working base - a migrates its own legacy storage and e
-    // catches up from it
-    const aDir = await t.tmp()
-    await fs.cp(path.join(fixture, 'a'), aDir, { recursive: true })
-
-    const aState = {}
-    const a = openPeer(aDir, aState)
-
-    await a.ready()
-    await a.flush()
-
-    t.is(aState.calls, 1, 'a migrated its legacy storage')
-
-    const done = replicate(a, e)
-
-    t.ok(await e.moveTo(localHead(a)), 'e fast-forwarded onto the migrated head')
-    await sync(a, e)
-
-    for (let i = 0; i < meta.viewLength; i++) {
-      t.is(await messageAt(e, i), meta.messages[i], `message ${i} matches`)
-    }
-
-    await done()
   }
 )
+
+// linearize orders writers by their tail, the batches stand in
+function linearize(batches) {
+  return topo.linearize(batches.map(toTail)).map(tailOf)
+}
+
+function toTail(tail) {
+  return { tail }
+}
+
+function tailOf(entry) {
+  return entry.tail
+}

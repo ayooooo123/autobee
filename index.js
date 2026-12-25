@@ -4,32 +4,34 @@ const b4a = require('b4a')
 const safetyCatch = require('safety-catch')
 const Hyperbee = require('hyperbee2')
 const ID = require('hypercore-id-encoding')
-const rrp = require('resolve-reject-promise')
 const Signal = require('signal-promise')
-const AutobeeWakeup = require('autobee-wakeup')
+const Wakeup = require('./lib/wakeup.js')
 const Hypercore = require('hypercore')
 const crypto = require('hypercore-crypto')
 const c = require('compact-encoding')
 const asserts = require('./lib/asserts.js')
 const boot = require('./lib/boot.js')
-const { DEFAULT_MANIFEST_VERSION } = require('./lib/constants.js')
+const {
+  MAPPED_AUTOBEE_VERSION,
+  MAPPED_MANIFEST_VERSION,
+  DEFAULT_MANIFEST_VERSION
+} = require('./lib/constants.js')
+
 const { resolveWeight, currentWeight } = require('./lib/witness.js')
 const encoding = require('./lib/encoding.js')
 const { AutobeeEncryption, WriterEncryption, ViewEncryption } = require('./lib/encryption.js')
-const FastForward = require('./lib/fast-forward.js')
 const System = require('./lib/system.js')
 const ApplyCalls = require('./lib/apply-calls.js')
 const topo = require('./lib/topo.js')
 const { ActiveWriters } = require('./lib/writers.js')
 const TrustedPeers = require('./lib/trusted.js')
+const { Remapper, recoveryPeersConfigured } = require('./lib/remap.js')
 const ApplyView = require('./lib/apply-view.js')
 const UpdateChanges = require('./lib/updates.js')
 const migrations = require('./lib/migrations.js')
 
 const EMPTY_HEAD = { length: 0, key: null }
 const DEFAULT_ACK_THRESHOLD = 32
-const BOOT_NETWORK_TIMEOUT = 5000
-const REINDEX_PREFETCH = 4096
 const INTERRUPT = new Error('Apply interrupted')
 
 module.exports = class Autobee extends ReadyResource {
@@ -63,7 +65,8 @@ module.exports = class Autobee extends ReadyResource {
         await 1
         await this._bootGuard.ready()
       },
-      getEncryptionProvider: this.getViewEncryption
+      getEncryptionProvider: this.getViewEncryption,
+      mappings: true
     })
 
     this.store = store
@@ -101,6 +104,7 @@ module.exports = class Autobee extends ReadyResource {
     this.keyPair = null
     this.writers = null
     this.bumping = 0
+    this.remapped = false
 
     // fastForward: false disables all fast-forwards - both wakeup and boot
     const fastForward = handlers.fastForward === false ? null : handlers.fastForward || {}
@@ -115,14 +119,8 @@ module.exports = class Autobee extends ReadyResource {
 
     this.trusted = new TrustedPeers(this, handlers)
 
-    this.ff = null
-    this.fastForwarding = null
-    this.fastForwardTo = null
-    this._ffCandidates = new Map()
-    this._ffSearching = null
+    this._moveTo = null
     this._bumpSignal = new Signal()
-    this._networkBooted = false
-    this._networkBooting = false
 
     this._workingBee = bee
     this._workingView = new ApplyView(this._workingBee, this)
@@ -137,7 +135,6 @@ module.exports = class Autobee extends ReadyResource {
     this._localViewLength = 0
 
     this._draining = null
-    this._updating = null
 
     this.legacyViews = handlers.legacyViews || []
 
@@ -150,8 +147,10 @@ module.exports = class Autobee extends ReadyResource {
     this._now = handlers.now || Date.now // overridable for clock-drift tests
     this._preapply = handlers.preapply || null
     this._preApplied = false
-    this._reindexed = false
-    this._strictReindex = !!handlers.strictReindex
+    this._remapper = null
+    this._remapFailed = false
+    this._remapSettle = handlers.remapSettle // override in tests
+    this._forceAck = false
     this._warmup = handlers.warmup || null
     this._hasApply = !!handlers.apply
     this._hasUpdate = !!handlers.update
@@ -166,11 +165,13 @@ module.exports = class Autobee extends ReadyResource {
     this.interrupted = null
     this._interrupting = false
     this._onErrorBound = this._onError.bind(this)
+    this._warn = emitWarning.bind(this)
     this._onGroupUpdateBound = this._onGroupUpdate.bind(this)
 
     this.wakeupCapability = null
-    this._wakeup = new AutobeeWakeup(this, handlers)
+    this._wakeup = new Wakeup(this, handlers)
     this.previousDrain = 0
+    this._storedPreviousDrain = 0
 
     this._catchupMigratedNodes = null
     this._migrating = false
@@ -185,12 +186,18 @@ module.exports = class Autobee extends ReadyResource {
     return auto instanceof Autobee
   }
 
-  get isIndexer() {
-    return this.writers ? this.writers.localWriter.isIndexer : false
-  }
-
   get appending() {
     return this.writers ? this.writers.localWriter.appending : false
+  }
+
+  // until the store is on the remapped generation, by its own remap or a landing
+  get remapping() {
+    return !this.remapped
+  }
+
+  // the commit of a remap is the only thing a landing waits for
+  get committing() {
+    return this._remapper !== null && this._remapper.committing
   }
 
   get writable() {
@@ -207,7 +214,7 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   get busy() {
-    return !!(this._draining || this._updating)
+    return !!this._draining
   }
 
   async _getCorePreload(name) {
@@ -254,6 +261,7 @@ module.exports = class Autobee extends ReadyResource {
       this.id = result.bootstrap.core.id
       this.encryptionKey = result.encryptionKey
       this.previousDrain = result.previousDrain
+      this._storedPreviousDrain = result.previousDrain
       this.local = result.local
 
       if (this.encrypted && this.encryptionKey === null) {
@@ -292,24 +300,23 @@ module.exports = class Autobee extends ReadyResource {
 
   getExternalWriters() {
     const keys = []
-    for (const w of this.writers.active.values()) {
+    for (const w of this.writers) {
       if (w === this.writers.localWriter) continue
-      keys.push(w.core.key)
+      keys.push(w.key)
     }
     return keys
   }
 
   getWriterViews(key) {
-    const id = b4a.toString(key, 'hex')
-    const w = this.writers.active.get(id)
-    if (!w) return []
+    const w = this.writers.get(key)
+    if (w === null) return []
     return w.views()
   }
 
   // the cores a mirror should pin: our writer core, our views when we are
   // trusted, and (with wait) the most recent trusted head so a mirror that
   // forgets to add one still pins a valid entrypoint
-  async cores({ wait = true, local = true, all = false } = {}) {
+  async cores({ wait = true, local = true, all = false, recursive = false, timeout } = {}) {
     if (!this._bootGuard.opened) await this._bootGuard.ready()
 
     const result = { key: this.key, views: null, writers: [] }
@@ -319,8 +326,10 @@ module.exports = class Autobee extends ReadyResource {
       result.writers.push(this.local.key)
 
       if (await this.trusted.isTrusted(this.local.key, this._workingView.view)) {
-        const localViews = await this.writers.localWriter.views()
-        for (const { key } of localViews) {
+        // views() answers from the loaded head, after a reopen it is not loaded yet
+        await this.writers.getLatestLocalOplog()
+
+        for (const { key } of this.writers.localWriter.views()) {
           views.set(b4a.toString(key, 'hex'), key)
         }
       }
@@ -330,7 +339,7 @@ module.exports = class Autobee extends ReadyResource {
       const head = await this.trusted.mostRecentTrusted(this.view, null)
 
       if (head && (!local || !b4a.equals(head.key, this.local.key))) {
-        const oplog = await this._resolveOplogHint(head.key, head.length)
+        const oplog = await this._resolveOplogHint(head.key, head.length, { timeout })
         if (oplog && oplog.op.views) {
           const skey = oplog.op.views.system.key
           const vkey = oplog.op.views.view.key
@@ -350,8 +359,8 @@ module.exports = class Autobee extends ReadyResource {
 
       if (all) {
         const [viewCores, systemCores] = await Promise.all([
-          this.bee.cores({ local: false }),
-          this.system.bee.cores({ local: false })
+          this.bee.cores({ local: false, recursive, timeout }),
+          this.system.bee.cores({ local: false, recursive, timeout })
         ])
 
         for (const key of viewCores) {
@@ -391,6 +400,7 @@ module.exports = class Autobee extends ReadyResource {
   async _close() {
     this._interrupting = true
     this._bumpSignal.notify()
+    if (this._remapper !== null) this._remapper.destroy()
 
     // the local core holds the exclusive lock but the local writer closes it
     // early in the teardown, so hand the lock to a detached session that
@@ -441,8 +451,6 @@ module.exports = class Autobee extends ReadyResource {
     // rugpull the rest
     await this.store.close()
 
-    if (this._ffSearching) await this._ffSearching
-    if (this._updating) await this._updating
     if (this._draining) await this._draining
 
     // let in-flight writer adds finish
@@ -567,8 +575,8 @@ module.exports = class Autobee extends ReadyResource {
       this._migrating = true
       this._catchupMigratedNodes = result.migration.catchup
 
-      // ff boot invalidated by migration
-      this.bootFrom = null
+      // ff boot invalidated by migration, unless nothing migrated
+      if (system.length > 0) this.bootFrom = null
 
       for (const batch of result.migration.catchup) {
         const { key, length } = batch[batch.length - 1]
@@ -598,24 +606,15 @@ module.exports = class Autobee extends ReadyResource {
     this._localFlushes = this.system.flushes
   }
 
-  async _isReindexing() {
-    if (this._networkBooted || !this._ffEnabled || this._migrating) return false
-    return !(await this._isReindexed())
-  }
-
   async _bootOnline() {
     if (!this._bootOnlineGuard.enter()) return
 
     try {
       if (!this._bootGuard.opened) await this._bootGuard.ready()
 
-      for (const head of this.system.heads) {
-        await this.writers.add(head.key)
-      }
-
-      if (!this.system.heads.length) {
-        await this.writers.add(this.bootstrap.key)
-      }
+      // known heads count as announced
+      for (const head of this.system.heads) this.writers.wakeup(head.key, 0)
+      if (!this.system.heads.length) this.writers.wakeup(this.bootstrap.key, 0)
 
       await this._bump(true)
     } catch (err) {
@@ -689,53 +688,131 @@ module.exports = class Autobee extends ReadyResource {
     this.emit('error', err)
   }
 
-  async compactMaybe() {
-    if (await this._isReindexed()) return
+  // the remap runs in the background, the drain picks it up once finished
+  _startRemap() {
+    // a migration is walked once it has caught up
+    if (this._migrating || this.system.migration) return
 
-    const latest = await this.writers.getLatestLocalOplog()
-    const views = latest ? latest.views : null
-
-    const from = this._workingBee.head()
-    await this._reindexBee(this._workingBee, views ? views.view : null)
-    this.bee.move(this._workingBee.head())
-
-    const map = await migrations.mapReindexedView(this, from, REINDEX_PREFETCH)
-    await this._reindexBee(this.system.bee, views ? views.system : null, map)
-
-    await this.system.reset()
-
-    this._reindexed = true
-  }
-
-  async _isReindexed() {
-    const head = this.system.bee.head()
-    if (head === null) return true
-    if (await this._shouldReindex(head.key)) return false
-
-    const view = this.system.view
-    if (!view || !view.key) return true
-    return !(await this._shouldReindex(view.key))
-  }
-
-  async _reindexBee(bee, flushed, map = null) {
-    const head = bee.head()
-    const local = bee.context.local
-    if (head === null) return
-    if (!(await this._shouldReindex(head.key))) return
-
-    if (flushed && flushed.key && b4a.equals(flushed.key, local.key)) {
-      bee.move({ key: local.key, length: flushed.start + flushed.length })
+    // a system of the remapped generation reads current cores only
+    if (this.system.isGenesis() || this.system.version >= MAPPED_AUTOBEE_VERSION) {
+      this._onremapped(null, false)
       return
     }
 
-    await bee.reindex(async (change) => !(await this._shouldReindex(change.head.key)), {
-      prefetch: REINDEX_PREFETCH,
-      map
-    })
-    bee.move({ key: local.key, length: local.length })
+    // without recovery peers nothing the remap reads can be trusted: not
+    // attempted, and said once until a landing asks again
+    if (!recoveryPeersConfigured()) {
+      if (!this._remapFailed) {
+        this._remapFailed = true
+        this._warn(new Error('No recovery peers configured'))
+      }
+      return
+    }
+
+    const remapper = new Remapper(this)
+    this._remapper = remapper
+    this._remapFailed = false
+
+    // a destroyed remap fails its reads after the fact, which says nothing
+    // a remap that was replaced meanwhile fails on its own, not the store's
+    const failed = (err) => {
+      if (remapper.destroyed || this.closing || this._remapper !== remapper) return
+      this._remapFailed = true
+      this._warn(err)
+    }
+
+    remapper.run({ settle: this._remapSettle }).then(this.bumpSoon.bind(this), failed)
   }
 
-  async _shouldReindex(key, { unknown = false, length = 0, timeout = 0 } = {}) {
+  // applies ran meanwhile, but only a landing could have linked new cores and
+  // a landing destroys the remap, so what the walk found is all there is
+  async _finishRemap() {
+    const remapper = this._remapper
+
+    if (this.remapped) {
+      this._remapper = null
+      return
+    }
+
+    const mappings = remapper.mappings
+
+    // the remap stays in place until the claim, so an old head is still refused
+    try {
+      if (mappings.views.length === 0 && mappings.systems.length === 0) {
+        this._onremapped(null, true)
+        return
+      }
+
+      if (mappings.views.length > 0) {
+        await this._workingBee.write({ mappings: mappings.views }).flush()
+        if (remapper.destroyed) return
+
+        // the table may have been known before the write (a run interrupted
+        // before its claim), in which case the root is still the original:
+        // moving onto the head resolves it through the table
+        const head = this._workingBee.head()
+        this._workingBee.move(head)
+        this.bee.move(head)
+      }
+
+      this.system.mappings = mappings.systems
+      this._onremapped(mappings, true)
+    } finally {
+      if (this._remapper === remapper) this._remapper = null
+    }
+  }
+
+  _onremapped(mappings, ack) {
+    this.remapped = true
+    // a writer flushes right away, claiming the generation for whoever lands on it
+    if (ack && this.writers.writable) this._forceAck = true
+    this.emit('remap', mappings)
+  }
+
+  async _onLegacyHead(bee) {
+    const head = bee.head()
+    if (head === null) return false
+
+    const core = this.store.get({ key: head.key, active: false })
+
+    try {
+      await core.ready()
+      return core.manifest !== null && core.manifest.version <= 1
+    } finally {
+      await core.close()
+    }
+  }
+
+  async _reachable(bee, opts) {
+    if (await this._onLegacyHead(bee)) return []
+    return bee.cores({ recursive: true, local: false, ...opts })
+  }
+
+  async _unmappedCores(opts) {
+    const [views, systems] = await Promise.all([
+      this._reachable(this._workingBee, opts),
+      this._reachable(this.system.bee, opts)
+    ])
+
+    const cores = { views: [], systems: [] }
+
+    // a view never written is recorded at length 0: nothing is read from it
+    const view = this.system.view
+    const empty = view && view.length === 0 ? view.key : null
+
+    for (const key of views) {
+      if (empty !== null && b4a.equals(key, empty)) continue
+      if (await this._needsRemap(key)) cores.views.push(key)
+    }
+
+    for (const key of systems) {
+      if (await this._needsRemap(key)) cores.systems.push(key)
+    }
+
+    return cores
+  }
+
+  async _needsRemap(key, { unknown = true, length = 0, timeout = 0 } = {}) {
     // an inactive session never attaches to a peer, so fetching needs an active one
     const core = this.store.get({ key, active: unknown && length > 0 })
 
@@ -747,8 +824,8 @@ module.exports = class Autobee extends ReadyResource {
       }
 
       if (core.manifest === null) return unknown
-      if (core.manifest.version >= DEFAULT_MANIFEST_VERSION) return false
-      return this._strictReindex || core.manifest.version > 1
+      if (core.manifest.version >= MAPPED_MANIFEST_VERSION) return false
+      return core.manifest.version > 1
     } finally {
       await core.close()
     }
@@ -764,85 +841,82 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _drain() {
-    if (this._updating) await this._updating
-
     await this._runPreApply()
 
     this.stats.drains++
 
     if (this.bootFrom) {
-      const { head = null, legacy = null } = this.bootFrom
+      const { head } = this.bootFrom
 
       this.bootFrom = null
-      this._networkBooted = true
 
-      if (legacy) {
-        await this._bootFromSystem(legacy)
-      } else if (head) {
-        this._wakeup.hint({ key: head.key, length: head.length || 0 })
-        await this._bootFromHead(head)
-      }
-    } else if (await this._isReindexing()) {
-      this._networkBooted = true
-      await this._bootFromNetwork()
+      this.trusted.pin(head.key)
+      this._wakeup.hint({ key: head.key, length: head.length || 1 })
     }
 
-    // preferably get a peer's compacted view during bootFrom
-    if (this.fastForwardTo === null) await this.compactMaybe()
+    if (this._remapper !== null && this._remapper.mappings !== null && !this._remapFailed) {
+      await this._finishRemap()
+    }
+    if (!this.remapped && this._remapper === null && this._nextFastForward() === null) {
+      this._startRemap()
+    }
 
-    const changes = this._hasUpdate ? new UpdateChanges(this) : null
-    if (changes) changes.track()
+    while (!this._interrupting) {
+      const changes = this._hasUpdate ? new UpdateChanges(this) : null
+      if (changes) changes.track()
 
-    // Anything expecting work to be done during bumpSoon should do it here
-    while (!this._interrupting && this.bumping > 0) {
-      if (this._interrupting) break
-
-      // Ensure we catch updates during the drain (i.e. setLocal will bump)
-      if (this._updateLocalCore !== null) {
-        await this._rotateLocalWriter(this._updateLocalCore)
-      }
-
-      try {
-        while (!this._interrupting) {
-          await this._flushWakeup()
-          if (this._interrupting) break
-
-          if (this.fastForwardTo !== null) {
-            await this._applyFastForward()
-            await this.compactMaybe()
-            if (changes) changes.track()
-            this._needsUpdate = false
-            break // revaluate conditions...
-          }
-
-          if (await this._bumpPendingWriters()) continue
-
-          if (!(await this._appendAck())) break
-          this._needsUpdate = true
+      // Anything expecting work to be done during bumpSoon should do it here
+      while (!this._interrupting && this.bumping > 0) {
+        // Ensure we catch updates during the drain (i.e. setLocal will bump)
+        if (this._updateLocalCore !== null) {
+          await this._rotateLocalWriter(this._updateLocalCore)
         }
 
-        await this._flushLocal()
+        if (this._moveTo !== null) {
+          const head = this._moveTo
+          this._moveTo = null
+          this.writers.moveTo(head)
+        }
 
-        if (!this._interrupting) await this.writers.refresh()
-      } finally {
-        if (this.bumping === 1) this.bumping = 0
-        else this.bumping = 1
+        try {
+          while (!this._interrupting) {
+            await this._flushWakeup()
+            if (this._interrupting) break
+
+            const ff = this._nextFastForward()
+
+            if (ff !== null) {
+              await this._applyFastForward(ff)
+              if (changes) changes.track()
+              this._needsUpdate = false
+              break // revaluate conditions...
+            }
+
+            if (await this._bumpPendingWriters()) continue
+
+            if (!(await this._appendAck())) break
+            this._needsUpdate = true
+          }
+
+          await this._flushLocal()
+
+          if (!this._interrupting) await this.writers.refresh()
+        } finally {
+          if (this.bumping === 1) this.bumping = 0
+          else this.bumping = 1
+        }
       }
+
+      if (this._interrupting) break
+
+      if (this._needsUpdate) await this._update(changes, false)
+      await this._storeBoot()
+
+      // bumps that landed during update or storeBoot get one more pass
+      if (this.bumping === 0) break
     }
 
     this._draining = null
-    if (this._interrupting) return
-
-    const updating = rrp()
-    this._updating = updating.promise
-
-    try {
-      if (this._needsUpdate) await this._update(changes, false)
-      await this._storeBoot()
-    } finally {
-      this._updating = null
-      updating.resolve()
-    }
   }
 
   _onGroupUpdate({ key, length }) {
@@ -906,95 +980,30 @@ module.exports = class Autobee extends ReadyResource {
   async _filterTracked(key, length, results) {
     if (length) {
       const info = await this.system.get(key)
-      // if we've seen this already, ignore
-      if (info && info.length >= length) return
+      // if we've seen this already, ignore - unless we may still land on it
+      if (info && info.length >= length && !(await this._isLandingHead(key))) return
     }
     results.push({ key, length })
   }
 
+  async _isLandingHead(key) {
+    if (!this._ffEnabled || this.system.isGenesis()) return false
+    if (this.system.version >= MAPPED_AUTOBEE_VERSION) return false
+    // if we are behind and the peer is trusted, check them anyway
+    return !!(await this.trusted.isTrusted(key, this._workingView.view))
+  }
+
   async _flushWakeup() {
-    const hints = await this._applyWakeupHints()
-    if (!hints.length) return
-
-    this._queueFastForward(hints)
+    await this._applyWakeupHints()
   }
 
-  _queueFastForward(hints) {
-    if (!this._ffEnabled) return
-
-    for (const { key, length } of hints) {
-      if (length === 0) continue
-
-      const hex = b4a.toString(key, 'hex')
-      const previous = this._ffCandidates.get(hex)
-      if (previous === undefined || previous < length) this._ffCandidates.set(hex, length)
-    }
-
-    if (!this._ffCandidates.size || this._ffSearching !== null) return
-
-    // a scheduled fast-forward is applied by the drain before we look again
-    if (this.fastForwardTo !== null || this.fastForwarding !== null) return
-    if (this._interrupting || this.closing || this.bootFrom) return
-
-    // the migrated legacy nodes have to land on the legacy system before we
-    // move off it - requeue the hints so the ff is retried once they applied
-    if (this._catchupMigratedNodes !== null) {
-      this._wakeup.hint(hints)
-      return
-    }
-
-    this._ffSearching = this._searchFastForward().finally(() => {
-      this._ffSearching = null
-    })
-  }
-
-  async _searchFastForward() {
-    try {
-      while (this._ffCandidates.size) {
-        if (this.fastForwardTo !== null || this.fastForwarding !== null) return
-        if (this._interrupting || this.closing || this.bootFrom) return
-
-        const hints = flushCandidates(this._ffCandidates)
-
-        const heads = await this._readCandidateHeads(hints, FastForward.DEFAULT_TIMEOUT)
-
-        const ff = await FastForward.fromHeads(this, heads, {
-          skipGap: this._networkBooting,
-          timeout: FastForward.DEFAULT_TIMEOUT
-        })
-
-        if (ff === null) continue
-
-        if (this._interrupting || this.closing) {
-          await ff.close()
-          return
-        }
-
-        if (await this._runFastForward(ff)) return
-      }
-    } catch (err) {
-      safetyCatch(err)
-    }
-  }
-
-  async _readCandidateHeads(hints, timeout) {
-    const promises = []
-
-    for (const { key, length } of hints) {
-      if (length === 0) continue
-      promises.push(this._resolveOplogHint(key, length, { timeout }))
-    }
-
-    const ops = await Promise.all(promises)
-    const heads = []
-
-    for (const res of ops) {
-      if (res === null) continue
-
-      heads.push({ key: res.key, length: res.length })
-    }
-
-    return heads
+  // the writers inflate the heads they vouch for, the best landed one is ours
+  _nextFastForward() {
+    // the migrated legacy nodes have to land on the legacy system before we move off it
+    if (this._catchupMigratedNodes !== null) return null
+    // a queued move is the only fast-forward that runs
+    if (this._moveTo !== null) return null
+    return this.writers.nextFastForward()
   }
 
   async _resolveOplogHint(key, length, opts) {
@@ -1187,12 +1196,15 @@ module.exports = class Autobee extends ReadyResource {
 
     try {
       for (const batch of this._catchupMigratedNodes) {
-        const weight = await resolveWeight(this, batch[0])
+        const weight = await resolveWeight(this, batch[0], true)
         for (const node of batch) node.weight = weight
       }
 
-      for (const batch of topo.linearize(this._catchupMigratedNodes)) {
-        await this._processBatch(batch)
+      // linearize orders writers by their tail, the migrated batches stand in
+      const tails = this._catchupMigratedNodes.map((tail) => ({ tail }))
+
+      for (const { tail } of topo.linearize(tails)) {
+        await this._processBatch(tail)
         updated = true
       }
     } finally {
@@ -1295,12 +1307,12 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _appendAck() {
-    if (!this._acking && !this._reindexed) return false
+    if (!this._acking && !this._forceAck) return false
     if (!this.writers.writable) return false
 
-    if (this.writers.localWriter.pending !== null) return false
+    if (this.writers.localWriter.appending) return false
 
-    if (!this._reindexed) {
+    if (!this._forceAck) {
       if ((await this._flushesBehind()) < this._ackThreshold) return false
       if (await this._allHeadsTrusted()) return false
     }
@@ -1310,6 +1322,7 @@ module.exports = class Autobee extends ReadyResource {
     const t = Math.max(now, this.system.timestamp)
 
     this.writers.appendLocal(null, t, { start: 0, end: 0 }, links, false, null, null, null, t - now)
+    this._forceAck = false
     return true
   }
 
@@ -1348,31 +1361,35 @@ module.exports = class Autobee extends ReadyResource {
       }
     }
 
-    // apply the best next node to keep the prefix stable
-    const next = await this.writers.nextPendingNode({ local })
-    if (next === null) return false
+    const batches = await this.writers.drain({ local })
+    if (batches.length === 0) return false
 
-    const { writer: w, batch } = next
+    let done = false
 
-    const optimistic = this.optimistic && batch[0].optimistic
-
-    if (optimistic || w.isAdded || (w.isRemoved && w.hasReferrals())) {
-      await this._processBatch(batch)
-    } else {
-      w.removePending()
-      return true
+    try {
+      done = await this._processBatches(batches, true)
+    } finally {
+      // the unapplied rest is loaded again
+      if (!done) this.writers.reset()
     }
 
-    w.notify(batch)
-    this._needsUpdate = true
-    return true
+    if (done) return true
+
+    // the main round lands it on its way round, a local flush cannot, so it
+    // ends there and asks for one
+    if (local) this.bumpSoon()
+    return !local
+  }
+
+  async _resolveWeight(batch, wait) {
+    const weight = await resolveWeight(this, batch[0], wait)
+    for (const n of batch) n.weight = weight
   }
 
   async prepareBatch(batch) {
     const node = batch[0]
     // recomputed on every application, converges because prefixes converge
-    node.weight = await resolveWeight(this, node)
-    for (const n of batch) n.weight = node.weight
+    await this._resolveWeight(batch, true)
 
     if (
       node.hash &&
@@ -1389,22 +1406,40 @@ module.exports = class Autobee extends ReadyResource {
       this.stats.undos++
       this.trusted.clear()
       t.view = await this.system.undo(t.undo)
+
+      await this.writers.moved()
     }
 
     return t
   }
 
-  async _processBatch(batch) {
-    // a stack: the tip is pushed in reverse so it pops in order
-    const stack = [batch]
+  _processBatch(batch) {
+    return this._processBatches([batch], false)
+  }
+
+  // false when a ready fast-forward took over before all of it was applied
+  async _processBatches(batches, interruptible) {
+    // a stack: reversed in place so it pops in order
+    const stack = batches.reverse()
 
     while (stack.length) {
+      if (interruptible && this._nextFastForward() !== null) return false
+
       const batch = stack.pop()
       const t = await this.prepareBatch(batch)
 
       if (t.view) {
         this._workingBee.move(t.view)
-        for (let i = t.tip.length - 1; i >= 0; i--) stack.push(t.tip[i])
+        this._needsUpdate = true
+
+        // what is still to come is sorted into what we undid, so the tip is undone once
+        // a round: an unreadable claim does not count, a weight raised mid-round costs one
+        const pending = stack.reverse()
+        for (const b of pending) await this._resolveWeight(b, false)
+
+        const order = topo.merge(t.tip, pending)
+        stack.length = 0
+        for (let i = order.length - 1; i >= 0; i--) stack.push(order[i])
         continue
       }
 
@@ -1414,12 +1449,11 @@ module.exports = class Autobee extends ReadyResource {
 
       await this._applyBatch(batch, batch[0].optimistic)
 
-      // trigger any upstream writer waiting for this batch early
-      const id = b4a.toString(batch[0].key, 'hex')
-      const length = batch[batch.length - 1].length
-
-      this.writers.triggers.trigger(id, length)
+      this.writers.resolved(batch[0].key, batch[batch.length - 1].length)
+      this._needsUpdate = true
     }
+
+    return true
   }
 
   async _applyBatch(batch, optimistic) {
@@ -1461,8 +1495,6 @@ module.exports = class Autobee extends ReadyResource {
 
     const changed = await this.system.flush(batch, this._workingBee)
 
-    if (this._reindexed && (await this._isReindexed())) this._reindexed = false
-
     if (this.system.promotions.changed) this._prefetchApprovals().catch(safetyCatch)
 
     if (local) {
@@ -1471,19 +1503,29 @@ module.exports = class Autobee extends ReadyResource {
       this._localFlushes = this.system.flushes
     }
 
-    for (const { key, added } of changed) {
-      if (added) await this.writers.add(key)
-      else await this.writers.remove(key)
+    for (const { key } of changed) this.writers.changed(key)
+  }
+
+  _hasUnappliedWriters() {
+    for (const w of this.writers.active.values()) {
+      if (w === this.writers.localWriter || w.isFrozen || w.core === null) continue
+      if (w.length < w.core.length) return true
     }
+
+    return false
   }
 
   async _storeBoot() {
     const proms = []
 
+    if (!this._hasUnappliedWriters()) {
+      this._storedPreviousDrain = this.previousDrain
+    }
+
     proms.push(
       this.local.setUserData(
         'autobee/previous-drain',
-        encoding.encodePreviousDrain(this.previousDrain)
+        encoding.encodePreviousDrain(this._storedPreviousDrain)
       )
     )
 
@@ -1519,6 +1561,7 @@ module.exports = class Autobee extends ReadyResource {
     await this._bump(false)
   }
 
+  // TODO: a mode that force appends now, a sparse offline peer waits on reads
   async append(values, { optimistic = false } = {}) {
     if (this.closing) throw new Error('Autobee closed')
 
@@ -1572,7 +1615,20 @@ module.exports = class Autobee extends ReadyResource {
       batch.push(node)
     }
 
-    return this._bump(false)
+    const last = batch[batch.length - 1]
+    let fastForwards = this.stats.fastForwards
+
+    await this._bump(false)
+
+    // a fast-forward can take a drain over before our nodes went in
+    while (
+      this.stats.fastForwards !== fastForwards &&
+      this.writers.localWriter.queue.includes(last) &&
+      !this.closing
+    ) {
+      fastForwards = this.stats.fastForwards
+      await this._bump(false)
+    }
   }
 
   async _flushLocal() {
@@ -1604,108 +1660,21 @@ module.exports = class Autobee extends ReadyResource {
     this._localViewLength = 0
   }
 
-  async moveTo(head, { timeout = 0 } = {}) {
-    if (!this._bootGuard.opened) await this._bootGuard.ready()
+  // lands from the drain once the head is in hand, 'move-to' says when
+  moveTo(head) {
     if (this.closing) throw new Error('Autobee closed')
 
-    // an explicit move goes wherever it is pointed, backwards included
-    const ff = await FastForward.fromHead(this, head, null, { force: true, rewind: true, timeout })
-    if (ff === null) return null
+    // a head we were handed is one we trust
+    this.trusted.pin(head.key)
 
-    if (!(await this._runFastForward(ff, { force: true, rewind: true }))) return null
-
-    return this.ff.promise
-  }
-
-  // legacy: ungated boot straight onto a system head
-  async _bootFromSystem(system) {
-    try {
-      const ff = new FastForward(this, system, { timeout: FastForward.DEFAULT_TIMEOUT })
-      return await this._runFastForward(ff, { force: true })
-    } catch (err) {
-      safetyCatch(err)
-      return false
-    }
-  }
-
-  async _bootFromHead(head) {
-    const timeout = FastForward.DEFAULT_TIMEOUT
-
-    try {
-      const oplog = await this._resolveOplogHint(head.key, head.length || 0, { timeout })
-      if (oplog === null) return false
-
-      const ff = await FastForward.fromHead(this, oplog, null, { force: true, timeout })
-
-      return ff !== null && (await this._runFastForward(ff, { force: true }))
-    } catch (err) {
-      safetyCatch(err)
-      return false
-    }
-  }
-
-  async _bootFromNetwork() {
-    this._networkBooting = true
-
-    try {
-      await this._waitForNetworkBoot()
-    } finally {
-      this._networkBooting = false
-    }
-  }
-
-  async _waitForNetworkBoot() {
-    const deadline = Date.now() + BOOT_NETWORK_TIMEOUT
-
-    this._requestWakeup()
-
-    while (!this._interrupting && !this.closing && this.fastForwardTo === null) {
-      const hints = await this._applyWakeupHints()
-      if (hints.length) this._queueFastForward(hints)
-
-      // the search bounds its own reads, so it always settles
-      if (this._ffSearching !== null) {
-        await this._ffSearching
-        return
-      }
-
-      if (hints.length || this.fastForwardTo !== null) return
-
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) return
-
-      await this._bumpSignal.wait(remaining)
-    }
-  }
-
-  async _runFastForward(ff, { force = false, rewind = false } = {}) {
-    if (this.fastForwardTo !== null || this.fastForwarding !== null) {
-      await ff.close()
-      return false
+    // a commit does not cover the head we move to
+    if (this._remapper !== null && this._remapper.committing) {
+      this._remapper.destroy()
+      this._remapper = null
     }
 
-    this.fastForwarding = ff
-
-    const result = await ff.run()
-    const flushes = ff.system.flushes
-    await ff.close()
-
-    if (this.fastForwarding === ff) this.fastForwarding = null
-
-    if (!result) return false
-
-    // never move backwards, a boot head can be older than what we already have
-    if (!rewind && flushes < this.system.flushes) return false
-
-    // apply ran while we searched, only drop it if it no longer moves us forward
-    if (!force && flushes <= this.system.flushes) return false
-
-    this.fastForwardTo = result
-    this.ff = rrp()
-
+    this._moveTo = head
     this.bumpSoon()
-
-    return true
   }
 
   async _runMigration() {
@@ -1719,11 +1688,25 @@ module.exports = class Autobee extends ReadyResource {
     await this._handlers.migrate(migration.views, migration.head)
   }
 
-  async _applyFastForward() {
+  async _applyFastForward(ff) {
     const changes = this._hasUpdate ? new UpdateChanges(this) : null
     if (changes) changes.track()
 
-    const { head } = this.fastForwardTo
+    const { head, version } = ff.inflated
+
+    const isRemap =
+      this.system.version < MAPPED_AUTOBEE_VERSION && version >= MAPPED_AUTOBEE_VERSION
+
+    // a remapped head replaces whatever we were about to remap ourselves, as
+    // does a forced move during the commit: its walk no longer covers the head
+    if (this._remapper !== null) {
+      if (isRemap || this._remapper.committing) {
+        this._remapper.destroy()
+        this._remapper = null
+      } else {
+        this._remapper.cancel()
+      }
+    }
 
     const from = this.system.bee.head()
     const to = head
@@ -1735,12 +1718,19 @@ module.exports = class Autobee extends ReadyResource {
     this.bee.move(this.system.view)
     this._workingBee.move(this.system.view)
 
+    if (this.system.version < MAPPED_AUTOBEE_VERSION) this.remapped = false
+    this._remapFailed = false
+
+    // a remap that already ended is replaced, a cancelled one picks up from here
+    if (this._remapper !== null && this._remapper.finished) this._remapper = null
+    if (!this.remapped && this._remapper === null) this._startRemap()
+
     this._approvalCheck = true
-    this.fastForwardTo = null
 
     // process any wakeup while fast-forward itself was in flight
-    this._queueFastForward(await this._applyWakeupHints())
-    await this.writers.refresh()
+    await this._applyWakeupHints()
+
+    await this.writers.fastForwarded(ff)
 
     // we moved, so ask our peers to tell us their heads again
     this._requestWakeup()
@@ -1750,9 +1740,14 @@ module.exports = class Autobee extends ReadyResource {
 
     await this._updateAcking()
 
+    // the landing cancelled the remap, it picks up from here unless another
+    // landing is ready. the guards _startRemap has are not needed: a remap only
+    // exists once the boot migration is over, and a migration the landing
+    // brought along was run above, before the remap is touched
+    if (this._remapper !== null && this._nextFastForward() === null) this._remapper.restart()
+
     this.stats.fastForwards++
     this.emit('move-to', to, from)
-    this.ff.resolve({ to, from })
   }
 
   replay() {
@@ -1767,24 +1762,9 @@ function isObject(o) {
 function getBootOption(boot) {
   if (!boot) return null
 
-  // oldest style, supported for now but will go away: a bare key is legacy
-  if (boot.key) return { legacy: boot, head: null }
-
-  asserts.assert(!(boot.head && boot.legacy), 'Boot from either a head or a legacy pointer')
+  asserts.assert(!!boot.head, 'Boot from an oplog head, the legacy system pointer is gone')
 
   return boot
-}
-
-function flushCandidates(candidates) {
-  const hints = []
-
-  for (const [hex, length] of candidates) {
-    hints.push({ key: b4a.from(hex, 'hex'), length })
-  }
-
-  candidates.clear()
-
-  return hints
 }
 
 function noop() {}
@@ -1814,4 +1794,9 @@ function crashSoon(err) {
     throw err
   })
   throw err
+}
+
+function emitWarning(err) {
+  safetyCatch(err)
+  this.emit('warning', err)
 }
